@@ -1,0 +1,69 @@
+# ---- Model weights (large, downloaded separately — see README) ----
+data/models/*
+!data/models/.gitkeep
+*.gguf
+*.safetensors
+*.bin
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+build/
+dist/
+*.egg-info/
+.eggs/
+pip-wheel-metadata/
+
+# ---- Virtual environments / uv ----
+.venv/
+venv/
+env/
+ENV/
+.python-version.local
+.uv-cache/
+
+# ---- Testing / tooling caches ----
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pyright/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+.ipynb_checkpoints/
+
+# ---- Logs / telemetry output ----
+logs/
+*.log
+*.jsonl
+
+# ---- Secrets & credentials ----
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+id_rsa*
+id_ed25519*
+secrets/
+secrets.*
+credentials*.json
+service-account*.json
+.netrc
+.pypirc
+.huggingface/
+hf_token*
+
+# ---- IDE / OS ----
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
