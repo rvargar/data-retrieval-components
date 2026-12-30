@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal
@@ -100,6 +102,19 @@ class ChatResponse:
         return msg
 
 
+@dataclass
+class StreamStats:
+    """Filled in by :meth:`LocalLLM.stream_chat` when the stream completes."""
+
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    finish_reason: str | None = None
+    latency_ms: float | None = None
+    time_to_first_token_ms: float | None = None
+    tool_calls: list[ToolCall] = field(default_factory=list)
+
+
 class LocalLLM:
     """Chat-completion interface over a llama.cpp GGUF model.
 
@@ -112,9 +127,15 @@ class LocalLLM:
         self._llm = None
         self._handler = None
         self.sampling = SamplingParams()
+        # llama.cpp contexts are not thread-safe; several agents may share one LocalLLM.
+        self._lock = threading.RLock()
 
     # ------------------------------------------------------------------ #
     def load(self):
+        with self._lock:
+            return self._load()
+
+    def _load(self):
         if self._llm is None:
             if not self.config.model_path.is_file():
                 raise FileNotFoundError(
@@ -198,6 +219,7 @@ class LocalLLM:
         thinking: bool = False,
         tools: list[Tool] | None = None,
         tool_choice: ToolChoice = "auto",
+        response_format: dict[str, Any] | None = None,
         **sampling: Any,
     ) -> ChatResponse:
         """Blocking chat completion.
@@ -205,9 +227,14 @@ class LocalLLM:
         ``sampling`` may override ``temperature``, ``top_p``, ``top_k``, ``min_p``,
         ``repeat_penalty``; unset values use the GGUF/model-card defaults.
         With ``thinking=True`` allow a larger ``max_tokens``: reasoning counts against it.
+        ``response_format={"type": "json_object", "schema": {...}}`` constrains the output
+        to JSON (via a llama.cpp grammar).
         """
         handler_kwargs, params, extra = self._prepare(max_tokens, thinking, tools, tool_choice, sampling)
-        with track_llm_call("chat", self.config.model_name, params) as rec:
+        if response_format:
+            handler_kwargs["response_format"] = response_format
+            extra["llm.request.response_format"] = response_format.get("type")
+        with self._lock, track_llm_call("chat", self.config.model_name, params) as rec:
             rec.extra.update(extra)
             out = self._handler(llama=self._llm, messages=messages, **handler_kwargs)
             usage = out.get("usage") or {}
@@ -239,15 +266,17 @@ class LocalLLM:
         thinking: bool = False,
         tools: list[Tool] | None = None,
         tool_choice: ToolChoice = "auto",
+        stats: StreamStats | None = None,
         **sampling: Any,
     ) -> Iterator[OutputDelta]:
         """Streaming chat completion.
 
         Yields :class:`OutputDelta` items with ``kind`` = ``"reasoning"``, ``"content"`` or
-        ``"tool_call"``. Telemetry includes time-to-first-token.
+        ``"tool_call"``. Telemetry includes time-to-first-token. Pass a :class:`StreamStats`
+        to receive token usage / latency once the stream is exhausted.
         """
         handler_kwargs, params, extra = self._prepare(max_tokens, thinking, tools, tool_choice, sampling)
-        with track_llm_call("chat", self.config.model_name, {**params, "stream": True}) as rec:
+        with self._lock, track_llm_call("chat", self.config.model_name, {**params, "stream": True}) as rec:
             rec.extra.update(extra)
             splitter = OutputSplitter()
             n_chunks = 0
@@ -266,7 +295,16 @@ class LocalLLM:
             # usage block, so derive it from the context size after generation.
             rec.output_tokens = n_chunks
             rec.input_tokens = max(self._llm.n_tokens - n_chunks, 0)
-            self._record_output(rec, splitter)
+            reasoning_tokens = self._record_output(rec, splitter)
+            if stats is not None:
+                rec.end_ns = time.perf_counter_ns()  # provisional; telemetry overwrites on exit
+                stats.input_tokens = rec.input_tokens
+                stats.output_tokens = rec.output_tokens
+                stats.reasoning_tokens = reasoning_tokens
+                stats.finish_reason = rec.finish_reasons[0] if rec.finish_reasons else None
+                stats.latency_ms = rec.latency_ms
+                stats.time_to_first_token_ms = rec.time_to_first_token_ms
+                stats.tool_calls = list(splitter.tool_calls)
 
 
 ToolHandler = Callable[..., Any]

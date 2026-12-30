@@ -7,7 +7,8 @@ on-device through [llama.cpp](https://github.com/ggml-org/llama.cpp) via `llama-
 src/
 ├── model_wrapper/        # LocalLLM, ModelConfig, SamplingParams, Conversation
 │   ├── llm.py
-│   └── gemma_format.py   # parses Gemma 4 output: thinking channel + native tool calls
+│   ├── gemma_format.py   # parses Gemma 4 output: thinking channel + native tool calls
+│   └── strands_provider.py  # GemmaStrandsModel: Strands Agents provider (in-process, offline)
 ├── utils/
 │   └── telemetry.py      # token usage + latency, OTel-compatible JSON logs / spans / metrics
 └── run-examples.py       # user ↔ LLM conversation round example
@@ -93,7 +94,9 @@ Configuration via environment variables:
 | `OTEL_SERVICE_NAME`            | `data-retrieval-components`                 | `service.name` resource attribute        |
 | `OTEL_EXPORTER_OTLP_ENDPOINT`  | unset                                       | e.g. `http://localhost:4317` → enables OTLP export |
 
-The example runs three rounds: (1) a blocking answer, (2) a streamed follow-up with thinking
+Run one group only with `uv run python src/run-examples.py wrapper` or `... strands`.
+
+The wrapper examples run three rounds: (1) a blocking answer, (2) a streamed follow-up with thinking
 on, and (3) a tool-calling retrieval round against a toy in-memory index.
 Use `2>/dev/null` to hide the telemetry lines and see only the dialogue.
 
@@ -178,6 +181,70 @@ reply = rag.ask("What do we have on vector databases?")   # call → execute →
   `rag.add_tool_result(call, result)`, and call `rag.resume()`.
 - `tool_choice="none"` disables tools for a call. Forcing a specific tool isn't supported:
   llama-cpp-python would constrain the output to JSON, which conflicts with Gemma's native format.
+
+## Strands Agents
+
+`GemmaStrandsModel` connects [Strands Agents](https://strandsagents.com) to the local model.
+It runs in-process, with no HTTP server and no network access, and uses the same Gemma 4
+handling as `LocalLLM`: chat template, thinking switch, tool-call parsing and telemetry.
+
+```python
+from strands import Agent, tool
+from model_wrapper import LocalLLM
+from model_wrapper.strands_provider import GemmaStrandsModel
+
+@tool
+def search_index(query: str, year: int | None = None, top_k: int = 3) -> list[dict]:
+    """Search the document index.
+
+    Args:
+        query: Search keywords.
+        year: Only documents from this year.
+        top_k: Maximum number of results.
+    """
+    ...
+
+llm = LocalLLM()   # load the weights once and share them between agents
+
+search_agent = Agent(model=GemmaStrandsModel(llm), tools=[search_index],
+                     system_prompt="Use search_index and cite titles.")
+chat_agent = Agent(model=GemmaStrandsModel(llm, thinking=True, params={"max_tokens": 2048}))
+summary_agent = Agent(model=GemmaStrandsModel(llm, params={"temperature": 0.3}))
+
+search_agent("Which 2024 docs cover vector databases?")
+result = summary_agent("Summarise: ...", structured_output_model=MyPydanticModel)
+result.structured_output
+```
+
+Provider config (passed to the constructor or `update_config()`):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `thinking` | `False` | Gemma 4 thinking mode for this agent's requests (streamed as Strands `reasoningContent`) |
+| `params` | `{"max_tokens": 1024}` | `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty` (unset values use the model-card defaults) |
+| `model_id` | GGUF file stem | Name Strands reports for the model |
+| `context_window_limit` | `LLM_N_CTX` | Used by Strands conversation managers |
+
+How it works:
+- **Message conversion:** Strands messages are mapped to the OpenAI-style format the Gemma
+  template expects. `toolUse` becomes `tool_calls`, and `toolResult` becomes a `role: tool`
+  message. Reasoning is kept only on tool-call turns, as the model card requires.
+- **Tool schemas:** Pydantic/`@tool` schemas are flattened for Gemma's declaration format.
+  `Optional[X]` becomes `X` with `nullable`, and `$ref` references are inlined.
+- **Forced tool choice:** Strands' "must call a tool" and "must call tool X" settings (used for
+  `structured_output_model`) are done with a system-prompt instruction. A grammar would clash
+  with Gemma's tool-call format.
+- **Legacy `agent.structured_output()`:** this uses a llama.cpp JSON-schema grammar instead.
+- **Blocking work:** generation runs in a worker thread, so Strands' async loop isn't blocked,
+  and it honours Strands' `cancel_signal`.
+- **Shared model:** agents that share one `LocalLLM` take turns, because a lock serialises
+  generation. Requests are processed one at a time, not in parallel.
+- **Text only:** image, document and audio content blocks are skipped with a warning. Image
+  input needs the mmproj file and isn't wired up yet.
+
+Telemetry: the wrapper's JSON logs and spans (see below) are still emitted for every model
+call and tool run. Strands adds its own OpenTelemetry traces for agent cycles and tool calls,
+and both export through the same OTel SDK set up by `setup_otel()`.
 
 ## Telemetry
 
